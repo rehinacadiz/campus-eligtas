@@ -1,11 +1,8 @@
-// js/role-dashboard.js  (version 11)
+// js/role-dashboard.js  (version 13)
 // Used by safety-dashboard.html, drrm-dashboard.html and university-dashboard.html.
 // All three dashboards build the SAME map from this one file.
-// Map: wide frame on the USTP campus. The base map has NO text (when CARTO_KEY is
-// set or the Esri image loads), so buildings outside the campus are visible but
-// unlabeled. Buildings inside the campus outline show their NAME on the map.
-// If a base map cannot load, the next one is tried, so the map is never blank.
-// Active nodes are green dots. An SOS is a pulsing marker.
+// Map: labeled USTP building footprints, active node dots and distinct Level 1/2
+// SOS markers over a detailed campus street map.
 (() => {
   "use strict";
 
@@ -26,8 +23,8 @@
   const FINAL_STATUSES = ["resolved", "false_alarm"];
 
   // ---- Base map ----
-  // Free CARTO key: gives the plain street map WITHOUT text.
-  // Left empty, the page tries a satellite image first, then OpenStreetMap.
+  // CARTO Voyager provides a detailed, labeled street map. If it is unavailable,
+  // try standard OpenStreetMap and then satellite imagery.
   const CARTO_KEY = "cb1_5lsg_1_e208060dad60d51333df2e9b";
 
   // ---- USTP Cagayan de Oro campus outline [latitude, longitude] ----
@@ -82,8 +79,7 @@
 
   const MAP_HEIGHT = 640;        // map frame height in pixels
 
-  // Avoid overlapping building names at the campus overview scale.
-  const LABELS_FROM_ZOOM = 18.5;
+  const LABELS_FROM_ZOOM = 17;
 
   // Used by ?pick=buildings to assign and save exact coordinates.
   const CAMPUS_BUILDINGS = [
@@ -132,6 +128,7 @@
 
   // Normal OpenStreetMap (with names)
   const TILES_NAMES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+  const CAMPUS_BUILDINGS_GEOJSON = "data/ustp-cdo-buildings.geojson";
   const OSM_ATTRIBUTION =
     '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
 
@@ -219,27 +216,6 @@
     );
   }
 
-  // Is a point inside the campus outline?
-  function insideCampus(lat, lng) {
-    let inside = false;
-    const n = CAMPUS_POLYGON.length;
-
-    for (let i = 0, j = n - 1; i < n; j = i++) {
-      const yi = CAMPUS_POLYGON[i][0];
-      const xi = CAMPUS_POLYGON[i][1];
-      const yj = CAMPUS_POLYGON[j][0];
-      const xj = CAMPUS_POLYGON[j][1];
-
-      const crosses =
-        (yi > lat) !== (yj > lat) &&
-        lng < ((xj - xi) * (lat - yi)) / (yj - yi) + xi;
-
-      if (crosses) inside = !inside;
-    }
-
-    return inside;
-  }
-
   // "Engineering Building (8.48571, 124.65652)"
   function describeLocation(place, latitude, longitude) {
     const name = place || "Outside registered buildings";
@@ -321,6 +297,8 @@
   let map = null;
   let viewBounds = null;
   let baseMapNote = "";
+  let footprintNote = "";
+  let campusBoundaryLayer = null;
   let responderWatchId = null;
   let responderTracking = false;
   let responderStopping = false;
@@ -329,39 +307,45 @@
   let responderUpdatePending = false;
   let responderUpdatePromise = null;
   const layers = {};
-  const layerPoints = { buildings: [], nodes: [], incidents: [], responders: [] };
+  const layerPoints = {
+    footprints: [],
+    nodes: [],
+    incidents: []
+  };
 
   function injectStyles() {
     const style = document.createElement("style");
     style.textContent =
-      // pulsing emergency marker
-      ".eligtas-pulse{display:block;width:18px;height:18px;border-radius:50%;" +
-      "background:#DC2626;border:3px solid #fff;" +
-      "box-shadow:0 0 0 0 rgba(220,38,38,.7);animation:eligtasPulse 1.4s infinite}" +
-      ".eligtas-pulse.level2{background:#7F1D1D}" +
-      "@keyframes eligtasPulse{0%{box-shadow:0 0 0 0 rgba(220,38,38,.7)}" +
+      // Level 1 SOS markers are orange; Level 2 markers are red
+      ".eligtas-pulse{display:grid;place-items:center;width:28px;height:28px;" +
+      "border-radius:50%;background:#F59E0B;color:#1F2937;border:2px solid #B45309;" +
+      "font:700 14px Inter,sans-serif;box-shadow:0 0 0 0 rgba(245,158,11,.6);" +
+      "animation:eligtasPulse 1.4s infinite}" +
+      ".eligtas-pulse.level1{background:#F59E0B}" +
+      ".eligtas-pulse.level2{background:#DC2626;color:#fff;border-color:#991B1B;" +
+      "animation:eligtasLevel2Pulse 1.4s infinite}" +
+      "@keyframes eligtasPulse{0%{box-shadow:0 0 0 0 rgba(245,158,11,.6)}" +
+      "100%{box-shadow:0 0 0 18px rgba(245,158,11,0)}}" +
+      "@keyframes eligtasLevel2Pulse{0%{box-shadow:0 0 0 0 rgba(220,38,38,.7)}" +
       "100%{box-shadow:0 0 0 18px rgba(220,38,38,0)}}" +
-      // building dot (red inside the campus, gray outside)
-      ".eligtas-bdot{display:block;width:10px;height:10px;border-radius:50%;" +
-      "background:#DC2626;border:2px solid #fff;box-shadow:0 0 2px rgba(0,0,0,.5)}" +
-      ".eligtas-bdot.outside{background:#94A3B8}" +
+      // coordinate-picker marker
+      ".eligtas-bdot{display:block;width:14px;height:12px;border-radius:2px;" +
+      "background:rgba(59,130,246,.55);border:1.5px solid #2563EB;" +
+      "box-shadow:0 1px 2px rgba(30,64,175,.35)}" +
       // permanent building name label
-      ".eligtas-label{background:#fff;border:1px solid #991B1B;border-radius:4px;" +
-      "color:#7F1D1D;font:600 10px Inter,sans-serif;padding:1px 5px;" +
-      "box-shadow:none;white-space:nowrap}" +
+      ".eligtas-label{background:rgba(219,234,254,.94);border:1px solid #60A5FA;" +
+      "border-radius:4px;color:#1D4ED8;font:600 10px Inter,sans-serif;" +
+      "padding:1px 5px;box-shadow:none;white-space:nowrap}" +
       ".eligtas-label:before{display:none}" +
-      ".eligtas-responder{display:grid;place-items:center;width:24px;height:24px;" +
-      "border:2px solid #fff;border-radius:50%;background:#2563EB;color:#fff;" +
-      "font-size:13px;box-shadow:0 1px 4px rgba(0,0,0,.45)}" +
       // names hidden while zoomed out (see LABELS_FROM_ZOOM)
       ".eligtas-zoomed-out .eligtas-label{display:none}";
     document.head.appendChild(style);
   }
 
-  function dotIcon(outside) {
+  function dotIcon() {
     return L.divIcon({
       className: "",
-      html: '<span class="eligtas-bdot' + (outside ? " outside" : "") + '"></span>',
+      html: '<span class="eligtas-bdot"></span>',
       iconSize: [14, 14],
       iconAnchor: [7, 7]
     });
@@ -370,8 +354,7 @@
   // Base maps, best first. If one cannot load, the next one is used.
   function baseMapCandidates() {
     const osm = {
-      note: "Base map: standard OpenStreetMap (it shows names outside the campus too). " +
-        "Add a free CARTO key in role-dashboard.js for a map without text.",
+      note: "Base map: standard OpenStreetMap.",
       create: () => L.tileLayer(TILES_NAMES, {
         maxZoom: 19,
         attribution: OSM_ATTRIBUTION
@@ -390,7 +373,7 @@
       list.push({
         note: "",
         create: () => L.tileLayer(
-          "https://basemaps.cartocdn.com/rastertiles/voyager_nolabels/{z}/{x}/{y}{r}.png?key=" +
+          "https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png?key=" +
             encodeURIComponent(CARTO_KEY),
           {
             maxZoom: 19,
@@ -400,6 +383,8 @@
         )
       });
     }
+
+    list.push(osm);
 
     list.push({
       note: "Base map: satellite image (no text).",
@@ -415,7 +400,6 @@
       )
     });
 
-    list.push(osm);
     return list;
   }
 
@@ -467,7 +451,7 @@
     if (!map) return;
 
     map.invalidateSize();
-    map.fitBounds(viewBounds, { padding: [24, 24], animate: false });
+    map.fitBounds(viewBounds.pad(0.12), { padding: [24, 24], animate: false });
     updateLabelVisibility();
   }
 
@@ -593,7 +577,7 @@
 
       const id = current[0];
       result[id] = [event.latlng.lat.toFixed(6), event.latlng.lng.toFixed(6)];
-      placed[id] = L.marker(event.latlng, { icon: dotIcon(false) })
+      placed[id] = L.marker(event.latlng, { icon: dotIcon() })
         .bindTooltip(escapeHtml(current[1]), {
           permanent: true,
           direction: "right",
@@ -634,19 +618,22 @@
 
     addBaseMap();
 
-    L.polygon(CAMPUS_POLYGON, {
-      color: "#DC2626",
+    layers.footprints = L.layerGroup().addTo(map);
+
+    campusBoundaryLayer = L.polygon(CAMPUS_POLYGON, {
+      color: "#2563EB",
       weight: 2,
-      fillColor: "#DC2626",
-      fillOpacity: 0.05,
+      fillColor: "#60A5FA",
+      fillOpacity: 0.025,
       interactive: false
     }).addTo(map);
 
-    ["buildings", "nodes", "incidents", "responders"].forEach(name => {
+    ["nodes", "incidents"].forEach(name => {
       layers[name] = L.layerGroup().addTo(map);
     });
 
     fitCampus();
+    loadCampusFootprints();
 
     map.on("zoomend", updateLabelVisibility);
     window.addEventListener("resize", () => map.invalidateSize());
@@ -660,92 +647,83 @@
     return true;
   }
 
+  async function loadCampusFootprints() {
+    try {
+      const response = await fetch(CAMPUS_BUILDINGS_GEOJSON);
+      if (!response.ok) {
+        throw new Error("Building footprint data returned HTTP " + response.status + ".");
+      }
+
+      const collection = await response.json();
+      if (
+        !collection ||
+        collection.type !== "FeatureCollection" ||
+        !Array.isArray(collection.features)
+      ) {
+        throw new Error("Building footprint data has an invalid GeoJSON structure.");
+      }
+
+      L.geoJSON(collection, {
+        style: () => ({
+          color: "#2563EB",
+          weight: 1.5,
+          fillColor: "#60A5FA",
+          fillOpacity: 0.48
+        }),
+        onEachFeature: (feature, layer) => {
+          const properties = feature.properties || {};
+          const name = properties.name || "";
+          const labelText = name || (
+            properties.building === "shed"
+              ? "(?) Unnamed shed"
+              : "(?) Unnamed building"
+          );
+          const label = escapeHtml(labelText);
+
+          layer.bindPopup(
+            "<strong>" + label + "</strong><br>OpenStreetMap building outline"
+          );
+          layer.bindTooltip(label, {
+            permanent: true,
+            direction: "center",
+            className: "eligtas-label"
+          });
+        }
+      }).addTo(layers.footprints);
+
+      layerPoints.footprints = collection.features;
+      if (campusBoundaryLayer) campusBoundaryLayer.bringToFront();
+      updateLabelVisibility();
+      updateMapMessage();
+    } catch (error) {
+      console.error("Could not load USTP campus building outlines:", error);
+      footprintNote = "Campus building outlines could not be loaded.";
+      updateMapMessage();
+    }
+  }
+
   function updateMapMessage() {
     const element = document.getElementById("map-message");
     if (!element) return;
 
-    const buildings = layerPoints.buildings.length;
+    const footprints = layerPoints.footprints.length;
     const nodes = layerPoints.nodes.length;
     const emergencies = layerPoints.incidents.length;
-    const responders = layerPoints.responders.length;
 
-    let text = buildings + nodes + emergencies + responders > 0
-      ? "USTP CDO live map: " + buildings + " building(s), " + nodes +
-        " active node(s), " + emergencies + " emergency location(s) and " +
-        responders + " personnel location(s)."
-      : "No mapped buildings or active safety events yet. An active node is a green dot, " +
-        "and an SOS alert pulses red.";
+    let text = footprints + nodes + emergencies > 0
+      ? "USTP CDO live map: " + footprints + " campus building outline(s), " +
+        nodes + " active blue node(s), and " + emergencies + " emergency marker(s)."
+      : "No mapped campus buildings or active safety events yet. Active nodes are blue; " +
+        "Level 1 emergencies are orange and Level 2 emergencies are red.";
 
-    if (buildings === 0) {
-      text += " Building markers require latitude and longitude coordinates saved in the database.";
-    }
-
+    if (footprints > 0) text += " Building outlines \u00a9 OpenStreetMap contributors (ODbL).";
+    if (footprintNote) text += " " + footprintNote;
     if (baseMapNote) text += " " + baseMapNote;
 
     element.textContent = text;
   }
 
-  // ---- Buildings: name label, only for buildings inside the campus ----
-
-  // Draw only database locations or positions explicitly verified with the picker.
-  function buildingsToDraw(dbBuildings) {
-    const fromDb = dbBuildings
-      .filter(b => validCoordinate(b.latitude, b.longitude))
-      .map(b => ({
-        name: b.name || "Building",
-        lat: Number(b.latitude),
-        lng: Number(b.longitude)
-      }));
-
-    if (fromDb.length > 0) {
-      return fromDb;
-    }
-
-    return CAMPUS_BUILDINGS.flatMap(([id, name]) => {
-      const exact = BUILDING_POSITIONS[id];
-      if (!exact || !validCoordinate(exact[0], exact[1])) return [];
-
-      return [{ name, lat: Number(exact[0]), lng: Number(exact[1]) }];
-    });
-  }
-
-  function renderBuildings(dbBuildings) {
-    layers.buildings.clearLayers();
-    const points = [];
-
-    if (pickBuildings) {
-      layerPoints.buildings = points;
-      return;
-    }
-
-    buildingsToDraw(dbBuildings).forEach(building => {
-      const point = [building.lat, building.lng];
-      const onCampus = insideCampus(point[0], point[1]);
-
-      const marker = L.marker(point, { icon: dotIcon(!onCampus) })
-        .bindPopup(
-          "<strong>" + escapeHtml(building.name) + "</strong><br>" +
-          "<span>Campus building</span>"
-        );
-
-      // Names are shown only for buildings inside the campus
-      if (onCampus) {
-        marker.bindTooltip(escapeHtml(building.name), {
-          permanent: true,
-          direction: "right",
-          offset: [6, 0],
-          className: "eligtas-label"
-        });
-      }
-
-      marker.addTo(layers.buildings);
-      points.push(point);
-    });
-
-    layerPoints.buildings = points;
-  }
-
-  // Active nodes: green dot (only nodes that are connected to the web)
+  // Active nodes: blue dot (only nodes that are connected to the web)
   function renderNodes(nodes) {
     layers.nodes.clearLayers();
     const points = [];
@@ -758,9 +736,9 @@
 
       L.circleMarker(point, {
         radius: 7,
-        color: "#065F46",
+        color: "#1D4ED8",
         weight: 2,
-        fillColor: "#10B981",
+        fillColor: "#3B82F6",
         fillOpacity: 0.95
       })
         .bindPopup(
@@ -777,42 +755,19 @@
   }
 
   function renderResponders(responders) {
-    layers.responders.clearLayers();
-    const points = [];
     const now = Date.now();
     const currentUser = localStorage.getItem("username");
-    let ownLocationIsLive = false;
-
-    responders.forEach(responder => {
-      if (!responder.is_tracking || !validCoordinate(responder.latitude, responder.longitude)) {
-        return;
+    const ownLocationIsLive = responders.some(responder => {
+      if (
+        responder.username !== currentUser ||
+        !responder.is_tracking ||
+        !validCoordinate(responder.latitude, responder.longitude)
+      ) {
+        return false;
       }
-
       const updatedAt = new Date(responder.last_updated).getTime();
-      if (!Number.isFinite(updatedAt) || now - updatedAt > RESPONDER_STALE_MS) return;
-
-      if (responder.username === currentUser) ownLocationIsLive = true;
-
-      const point = [Number(responder.latitude), Number(responder.longitude)];
-      const icon = L.divIcon({
-        className: "",
-        html: '<span class="eligtas-responder"><i class="fa-solid fa-person"></i></span>',
-        iconSize: [24, 24],
-        iconAnchor: [12, 12]
-      });
-
-      L.marker(point, { icon })
-        .bindPopup(
-          "<strong>" + escapeHtml(responder.username || "Safety Office personnel") +
-          "</strong><br>Live GPS location<br>Last update: " +
-          escapeHtml(formatDate(responder.last_updated))
-        )
-        .addTo(layers.responders);
-
-      points.push(point);
+      return Number.isFinite(updatedAt) && now - updatedAt <= RESPONDER_STALE_MS;
     });
-
-    layerPoints.responders = points;
 
     if (
       dashboard === "safety" &&
@@ -827,7 +782,7 @@
   }
 
   // Active emergencies: the location sent by the SOS device
-  // (pulsing red marker, darker for Level 2)
+  // (orange for Level 1, red for Level 2)
   function renderIncidentMarkers(incidents) {
     layers.incidents.clearLayers();
     const points = [];
@@ -837,13 +792,15 @@
       if (!validCoordinate(incident.latitude, incident.longitude)) return;
 
       const point = [Number(incident.latitude), Number(incident.longitude)];
+      const level = String(incident.level || 1);
 
       const icon = L.divIcon({
         className: "",
         html: '<span class="eligtas-pulse' +
-          (incident.level === 2 ? " level2" : "") + '"></span>',
-        iconSize: [22, 22],
-        iconAnchor: [11, 11]
+          (level === "2" ? " level2" : " level1") + '">' +
+          escapeHtml(level) + "</span>",
+        iconSize: [32, 32],
+        iconAnchor: [16, 16]
       });
 
       L.marker(point, { icon, zIndexOffset: 1000 })
@@ -972,11 +929,8 @@
 
       if (buildings.ok) {
         setText("building-count", buildings.items.length);
-        renderBuildings(buildings.items);
       } else {
         failed.push("buildings");
-        // Keep the campus labels visible even if the server is slow
-        if (layerPoints.buildings.length === 0) renderBuildings([]);
       }
 
       if (nodes.ok) {
